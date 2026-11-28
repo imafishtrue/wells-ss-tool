@@ -13,7 +13,7 @@ A Windows **Minecraft screenshare scanner** for server staff. Run it, accept the
 - **Auto SS, about a minute.** Picks the Minecraft processes using the most memory, scans their memory and modules in parallel, and checks the bypass tricks listed in the credited guides (hosts file, Prefetch integrity, stopped logging services, event logs, USN journal and Recycle Bin activity around the screenshare).
 - **Works with any launcher.** Detects which launcher started the client (Modrinth App, Feather, Lunar, Badlion, LabyMod, CurseForge, Prism, PolyMC, MultiMC, ATLauncher, GDLauncher, TLauncher, SKLauncher, HMCL, PCL, official launcher and others) and finds each client's real game folder.
 - **Mods folder listing.** Lists every file in each running client's `mods` folder, with size and modified time.
-- **Disk space.** Reports free and total space for every fixed drive.
+- **Report size.** The report states how big it is and how much of the 20 MB limit is left.
 - **Clipboard-only output.** No server, no webhook, no PIN, no config file. The report is capped under 20 MB. Nothing is written to disk unless you pass `--save`.
 - **Detection only.** It never runs, injects or downloads anything from the files it inspects.
 - **Separate scan process.** Closing the dial does not stop the scan.

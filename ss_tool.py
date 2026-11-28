@@ -925,25 +925,8 @@ def _human(n):
         n /= 1024
 
 def scan_storage_and_mods(rep, java):
-    """Free disk space on every fixed drive, and every file in the mods folder of the running instance(s)."""
-    log("Disk space and mods folder...")
-    lines = []
-    try:
-        mask = ctypes.windll.kernel32.GetLogicalDrives()
-        for i in range(26):
-            if not mask & (1 << i):
-                continue
-            root = f"{chr(65 + i)}:\\"
-            if ctypes.windll.kernel32.GetDriveTypeW(root) != 3:          # fixed disks only
-                continue
-            try:
-                u = shutil.disk_usage(root)
-            except OSError:
-                continue
-            lines.append(f"{root}  {_human(u.free)} free of {_human(u.total)}  ({u.free * 100 // max(u.total, 1)}% free)")
-    except Exception as e:
-        lines.append(f"Could not read disk space: {e}")
-    rep.sections.append(("STORAGE", lines or ["No fixed drives found."]))
+    """Which launcher runs each client, and every file in the mods folder of the running instance(s)."""
+    log("Launchers and mods folder...")
     if java:
         rows = []
         for p in java:
@@ -1995,6 +1978,10 @@ def build_text(rep, scan_id):
     if rep.info:
         lines.append("== NOTES ==")
         lines += rep.info
+    # report size: how big this report is against the 20 MB limit (the size line itself is ~90 bytes, so add a margin)
+    size = len("\n".join(lines).encode("utf-8")) + 120
+    mb = size / (1024 * 1024)
+    lines.insert(4, f"Report size: {size / 1024:.1f} KB ({mb:.2f} MB of the 20 MB limit, {20 - mb:.2f} MB left)")
     return "\n".join(lines)
 
 def fit_report(text):
