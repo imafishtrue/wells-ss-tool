@@ -6,7 +6,7 @@ A Windows **Minecraft screenshare scanner** for server staff. Run it, accept the
 > SS Tool is **mostly human-made**. The original tool was written entirely by a human. It was then extended with the help of an AI assistant ([Claude](https://claude.ai) by Anthropic), which was used to add and rework features (for example the progress dial, the clipboard report, the launcher detection, the memory-scan speedups, and the signatures and checks taken from the guides and scripts credited below) and to write tests and this documentation. The exact AI/human split has not been measured.
 >
 > **AI-assisted code can contain mistakes. Read the code before you trust it, and never treat a report as proof on its own** (see [Limitations](#limitations)).
-
+And im not gonna be one of those devs that say "I didnt use ai!! i swear" it was mostly human i got ai to expand (and ai to read all 200 pages of red lotus) it helped me through looking through repositorys and the main script was without ai but ai kinda like finished it and extended it, also you need to be able to read like the flags because like every other tool... IT false flags 
 ## Features
 
 - **Only flags what is running.** Owning a cheat client's files is not a violation; running one is. The default scan inspects the live Minecraft process(es), not every file on disk.
