@@ -14,7 +14,7 @@ exactly what was collected before pasting it to staff.
 Partially made by AI (Claude) but mostly human: see README.md for the notice and
 the full list of credits and sources. MIT licensed.
 """
-import threading
+import threading, winreg
 import argparse, collections, concurrent.futures, csv, ctypes, datetime, glob, hashlib, hmac, io, json, math, os, platform, shutil, sqlite3, tempfile
 from ctypes import wintypes
 import re, secrets, socket, subprocess, sys, time, uuid, urllib.request, zipfile
@@ -182,9 +182,14 @@ def hidden_kwargs():
         pass
     return kw
 
+POWERSHELL = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\WindowsPowerShell\v1.0\powershell.exe")
+PLAYER_SID = ""        # set when the scan was approved with ANOTHER account's admin password (see use_player_profile)
+
 def ps(cmd, timeout=60):
+    if PLAYER_SID:
+        cmd = cmd.replace("HKCU:\\", f"Registry::HKEY_USERS\\{PLAYER_SID}\\")
     try:
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+        r = subprocess.run([POWERSHELL if os.path.isfile(POWERSHELL) else "powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
                             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + cmd],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                            stdin=subprocess.DEVNULL, **hidden_kwargs())
@@ -227,6 +232,7 @@ class Report:
     def __init__(self):
         self.findings = []   # dict(sev, cat, msg)
         self.info = []
+        self.incomplete = []  # reasons this scan could not check everything: such a report is never called CLEAN
         self.sections = []   # (title, [lines]) printed as their own report sections
         self.timeline = []   # (epoch, source, detail) -> merged "master timeline" in the report
 
@@ -235,6 +241,7 @@ class Report:
             self.timeline.append((ts, src, msg))
 
     def add(self, sev, cat, msg):
+        msg = redact(msg)
         key = (cat, msg)
         if any((f["cat"], f["msg"]) == key for f in self.findings):
             return
@@ -250,6 +257,8 @@ class Report:
             return "SUSPICIOUS", 0xE67E22
         if self.findings:
             return "REVIEW", 0xF1C40F
+        if self.incomplete:
+            return "INCOMPLETE", 0x95A5A6
         return "CLEAN", 0x2ECC71
 
 _T0 = time.time()
@@ -376,21 +385,148 @@ def detect_launcher(p, table):
             return name, [c[1] for c in chain]
     return ("Unknown / standalone", [c[1] for c in chain])
 
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("pid", wintypes.DWORD), ("heap", ctypes.c_void_p),
+                ("module", wintypes.DWORD), ("threads", wintypes.DWORD), ("ppid", wintypes.DWORD), ("pri", wintypes.LONG),
+                ("flags", wintypes.DWORD), ("exe", wintypes.WCHAR * 260)]
+
+def _proc_details(k, n, pid):
+    """(exe path, command line, working set, start time) of a process, as far as it may be read."""
+    exe, cmd, ws, started = "", "", 0, 0
+    h = k.OpenProcess(0x1000, False, pid)                        # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return exe, cmd, ws, started
+    try:
+        buf, ln = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+        if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(ln)):
+            exe = buf.value
+        raw, need = ctypes.create_string_buffer(131072), wintypes.ULONG()
+        if n.NtQueryInformationProcess(h, 60, raw, len(raw), ctypes.byref(need)) == 0:      # ProcessCommandLineInformation
+            size = int.from_bytes(raw.raw[:2], "little")
+            cmd = raw.raw[16:16 + size].decode("utf-16le", "replace")
+        ft = (ctypes.c_uint64 * 4)()
+        if k.GetProcessTimes(h, ctypes.byref(ft, 0), ctypes.byref(ft, 8), ctypes.byref(ft, 16), ctypes.byref(ft, 24)) and ft[0]:
+            started = int((ft[0] - 116444736000000000) / 1e7)
+        pmc = (ctypes.c_size_t * 9)()
+        if k.K32GetProcessMemoryInfo(h, pmc, ctypes.sizeof(pmc)):
+            ws = pmc[2]
+    finally:
+        k.CloseHandle(h)
+    return exe, cmd, ws, started
+
+def list_processes():
+    """Every running process through the Windows API: works in any display language and when PowerShell is blocked."""
+    k, n, _ = _k32()
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.c_void_p] * 4
+    k.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    n.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p]
+    snap = k.CreateToolhelp32Snapshot(2, 0)
+    pe = PROCESSENTRY32W(); pe.dwSize = ctypes.sizeof(pe)
+    out, more = [], k.Process32FirstW(snap, ctypes.byref(pe))
+    while more:
+        out.append({"Name": pe.exe, "ProcessId": pe.pid, "ParentProcessId": pe.ppid})
+        more = k.Process32NextW(snap, ctypes.byref(pe))
+    k.CloseHandle(snap)
+    for p in out:
+        p["ExecutablePath"], p["CommandLine"], p["WorkingSetSize"], p["Started"] = _proc_details(k, n, p["ProcessId"])
+    return out
+
+def _has_jvm(pid):
+    k, _, p = _k32()
+    h = k.OpenProcess(0x0410, False, pid)
+    if not h:
+        return False
+    try:
+        return any(os.path.basename(m[2]).lower() == "jvm.dll" for m in _remote_modules(k, p, h))
+    finally:
+        k.CloseHandle(h)
+
+# start-up classes that only a Minecraft client has on its command line (used for a renamed java)
+MC_MAIN = ("net.minecraft.client", "net.minecraft.launchwrapper", "net.fabricmc.loader", "org.quiltmc.loader", "cpw.mods.bootstraplauncher",
+           "cpw.mods.modlauncher", "org.prismlauncher.entrypoint", "org.multimc.entrypoint", "com.moonsworth.lunar")
+
 def scan_processes(rep):
     """Find the currently running Minecraft JVM(s). Nothing outside these processes is scanned."""
     log("Looking for the running Minecraft process...")
-    procs = ps_json("Get-CimInstance Win32_Process -Filter \"Name='javaw.exe' OR Name='java.exe'\" | "
-                    "Select-Object Name,ProcessId,ExecutablePath,CommandLine,WorkingSetSize | ConvertTo-Json -Compress", 90)
-    java = [p for p in procs if any(m in (p.get("CommandLine") or "").lower() for m in MC_MARKERS)]
-    if java:
-        rows = ps_json("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress", 60)
-        table = {r.get("ProcessId"): (r.get("ParentProcessId"), r.get("Name") or "", r.get("ExecutablePath") or "") for r in rows if isinstance(r, dict)}
-        for p in java:
-            try:
-                p["Launcher"], p["Chain"] = detect_launcher(p, table)
-            except Exception:
-                p["Launcher"], p["Chain"] = "Unknown / standalone", []
+    procs = list_processes()
+    java = []
+    for p in procs:
+        name, cmd = (p.get("Name") or "").lower(), (p.get("CommandLine") or "").lower()
+        if name in ("javaw.exe", "java.exe"):
+            if any(m in cmd for m in MC_MARKERS) or (not cmd and _has_jvm(p["ProcessId"])):
+                java.append(p)
+        elif any(m in cmd for m in MC_MAIN) and _has_jvm(p["ProcessId"]):
+            java.append(p)
+            rep.add(1, "Process", f"Minecraft runs under an unusual program name: {p.get('ExecutablePath') or name}")
+    table = {r["ProcessId"]: (r.get("ParentProcessId"), r.get("Name") or "", r.get("ExecutablePath") or "") for r in procs}
+    for p in java:
+        try:
+            p["Launcher"], p["Chain"] = detect_launcher(p, table)
+        except Exception:
+            p["Launcher"], p["Chain"] = "Unknown / standalone", []
     return java
+
+def process_sid(pid=None):
+    """Account SID a process runs as (this process when pid is None)."""
+    k = ctypes.WinDLL("kernel32"); adv = ctypes.WinDLL("advapi32")
+    H, D, V = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
+    k.OpenProcess.restype = H; k.OpenProcess.argtypes = [D, wintypes.BOOL, D]; k.CloseHandle.argtypes = [H]; k.LocalFree.argtypes = [V]
+    adv.OpenProcessToken.argtypes = [H, D, ctypes.POINTER(H)]
+    adv.GetTokenInformation.argtypes = [H, ctypes.c_int, V, D, ctypes.POINTER(D)]
+    adv.ConvertSidToStringSidW.argtypes = [V, ctypes.POINTER(V)]
+    h = k.OpenProcess(0x1000, False, os.getpid() if pid is None else int(pid))
+    if not h:
+        return ""
+    tok = H()
+    try:
+        if not adv.OpenProcessToken(h, 8, ctypes.byref(tok)):
+            return ""
+        buf, need = ctypes.create_string_buffer(512), D()
+        if not adv.GetTokenInformation(tok, 1, buf, 512, ctypes.byref(need)):
+            return ""
+        txt = V()
+        if not adv.ConvertSidToStringSidW(ctypes.cast(buf, ctypes.POINTER(V))[0], ctypes.byref(txt)):
+            return ""
+        sid = ctypes.wstring_at(txt.value); k.LocalFree(txt)
+        return sid
+    finally:
+        if tok:
+            k.CloseHandle(tok)
+        k.CloseHandle(h)
+
+def use_player_profile(rep, java, own=None, sid_of=process_sid):
+    """When a parent/admin typed THEIR password at the admin prompt, this scan runs as that account. Look at the player's
+    folders and registry (the account Minecraft runs as), not the administrator's."""
+    global PLAYER_SID
+    own = own or process_sid()
+    pid = java[0]["ProcessId"] if java else next((p["ProcessId"] for p in list_processes() if (p["Name"] or "").lower() == "explorer.exe"), None)
+    sid = sid_of(pid) if pid else ""
+    if not sid or not own or sid == own or not sid.startswith("S-1-5-21-"):
+        return
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" + "\\" + sid) as hk:
+            home = os.path.expandvars(winreg.QueryValueEx(hk, "ProfileImagePath")[0])
+    except OSError:
+        home = ""
+    if not os.path.isdir(home):
+        rep.incomplete.append("the player's account folders could not be found (scan approved with another account)")
+        return
+    PLAYER_SID = sid
+    os.environ.update(USERPROFILE=home, APPDATA=os.path.join(home, "AppData", "Roaming"), LOCALAPPDATA=os.path.join(home, "AppData", "Local"))
+    rep.info.append("The admin prompt was approved with a different account; the player's own folders and registry were scanned.")
+
+def player_hive():
+    """(root, prefix) of the player's registry hive."""
+    return (winreg.HKEY_USERS, PLAYER_SID + "\\") if PLAYER_SID else (winreg.HKEY_CURRENT_USER, "")
+
+def fixed_drives():
+    k = ctypes.WinDLL("kernel32")
+    mask = k.GetLogicalDrives()
+    sysd = os.environ.get("SystemDrive", "C:").upper()
+    ds = [f"{chr(65 + i)}:" for i in range(26) if mask & (1 << i) and k.GetDriveTypeW(f"{chr(65 + i)}:\\") == 3]
+    return sorted(ds, key=lambda d: d != sysd)
 
 def pick_deep(java, n):
     """With many Minecraft processes open, deep-scan (modules, jars, memory) only the n using the MOST MEMORY.
@@ -504,7 +640,7 @@ def scan_java(rep, java, modules=True):
         suspects = []
         for d in dlls:
             dl = d.lower()
-            if dl.startswith("c:\\windows\\"):
+            if dl.startswith(os.environ.get("SystemRoot", r"C:\Windows").lower() + "\\"):
                 continue
             base = os.path.basename(dl)
             if base.startswith(LWJGL_OK) or "4j.dll" in base or "\\lwjgl" in dl or "\\jna" in dl:
@@ -811,7 +947,7 @@ def clean(s):
 
 def scan_all_processes(rep):
     log("Scanning all running processes (signatures, VM guest tools, macro software)...")
-    procs = ps_json("Get-CimInstance Win32_Process | Select-Object Name,ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress", 90)
+    procs = list_processes()
     names = set()
     for p in procs:
         name = (p.get("Name") or ""); exe = (p.get("ExecutablePath") or ""); low = exe.lower()
@@ -820,7 +956,7 @@ def scan_all_processes(rep):
             continue
         for label, sev in match_sigs(name + " " + exe):
             rep.add(sev, "Process", f"{label}: {name} (PID {p.get('ProcessId')}) {exe}")
-        if low.endswith(".exe") and "\\appdata\\local\\temp\\" in low:
+        if low.endswith(".exe") and "\\appdata\\local\\temp\\" in low and low != sys.executable.lower():      # not this tool itself
             rep.add(1, "Process", f"Executable running from Temp: {exe}")
     for vm in VM_PROCS:
         if vm in names:
@@ -829,28 +965,40 @@ def scan_all_processes(rep):
         if proc in names:
             rep.add(1, "Macro software", f"{label} is running ({proc}): review its profiles for macros / debounce settings")
 
+def service_event(hexdata):
+    """Event 7036 stores 'ServiceName/state' as UTF-16 hex: the same in every display language."""
+    try:
+        txt = bytes.fromhex(hexdata or "").decode("utf-16le", "ignore").strip("\x00").lower()
+    except ValueError:
+        return None
+    name, _, state = txt.rpartition("/")
+    return (name, state) if name else None
+
 def scan_event_logs(rep):
     log("Event logs (Red Lotus key IDs 4616, 1102, 104, 3079, 7036)...")
     def events(logname, ids, n=40):
         cmd = ("try { Get-WinEvent -FilterHashtable @{LogName='%s';Id=%s} -MaxEvents %d -ErrorAction Stop | ForEach-Object { "
                "[pscustomobject]@{T=$_.TimeCreated.ToString('s'); P=$_.ProviderName; M=$_.Message} } | ConvertTo-Json -Compress } catch {}") % (logname, ids, n)
         return ps_json(cmd, 90)
-    for e in events("Security", "4616", 15):
-        proc = re.search(r"Process Name:\s*(.+)", e.get("M", ""))
-        pn = proc.group(1).strip() if proc else "?"
-        low = pn.lower()
-        if not low.endswith(("svchost.exe", "services.exe", "w32tm.exe", "systemsettings.exe")):
+    def xml_events(logname, ids, n, expr):
+        return ps_json("try { Get-WinEvent -FilterHashtable @{LogName='%s';Id=%s} -MaxEvents %d -ErrorAction Stop | ForEach-Object { $x=([xml]$_.ToXml()).Event; "
+                       "[pscustomobject]@{T=$_.TimeCreated.ToString('s'); V=[string](%s)} } | ConvertTo-Json -Compress } catch {}" % (logname, ids, n, expr), 90)
+    for e in xml_events("Security", "4616", 15, "($x.EventData.Data | Where-Object { $_.Name -eq 'ProcessName' }).'#text'"):
+        pn = (e.get("V") or "?").strip()
+        if not pn.lower().endswith(("svchost.exe", "services.exe", "w32tm.exe", "systemsettings.exe")):
             rep.add(2, "Event log", f"4616 system time changed at {e['T']} by {pn} (manual time change?)")
     for e in events("Application", "3079", 5):
         rep.add(3, "Event log", f"3079 USN journal deleted at {e['T']} ({e.get('P','')}): artifact clearing")
-    for e in events("System", "7036", 200):
-        m = e.get("M", "")
-        if "event log" in m.lower() and "stopped" in m.lower():
+    for e in xml_events("System", "7036", 200, "$x.EventData.Binary"):
+        if service_event(e.get("V")) == ("eventlog", "1"):                 # raw service name/state; 1 = stopped
             rep.add(3, "Event log", f"7036 Windows Event Log service stopped at {e['T']}")
     if is_admin():
-        usn = ps("try { fsutil usn queryjournal C: } catch {}")
-        if usn and "usn journal id" not in usn.lower() and "journal id" not in usn.lower():
-            rep.add(2, "Event log", "USN journal on C: is not active/readable (deleted or disabled)")
+        sysd = fixed_drives()[0] if fixed_drives() else "C:"
+        _, err = usn_open(sysd, close=True)
+        if err in (1178, 1179):
+            rep.add(2, "Event log", f"USN journal on {sysd} is {'being deleted' if err == 1178 else 'not active'} (deleted or disabled)")
+        elif err:
+            rep.info.append(f"USN journal on {sysd} could not be queried (Windows error {err}).")
     else:
         rep.info.append("Security-log and USN checks need administrator rights; some event checks may be incomplete.")
 
@@ -891,21 +1039,64 @@ def scan_registry(rep):
     except OSError:
         pass
 
+def process_cwd(pid):
+    """Working folder of another 64-bit process, read (only) from its process parameters. Prism/MultiMC-style launchers start
+    the game inside the instance's folder and hand the rest over through stdin, so it is not on the command line."""
+    class PBI(ctypes.Structure):
+        _fields_ = [("r1", ctypes.c_void_p), ("peb", ctypes.c_void_p), ("r2", ctypes.c_void_p * 2), ("pid", ctypes.c_void_p), ("r3", ctypes.c_void_p)]
+    k, n, _ = _k32()
+    n.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p]
+    h = k.OpenProcess(0x0410, False, int(pid))
+    if not h:
+        return ""
+    try:
+        pbi = PBI()
+        if n.NtQueryInformationProcess(h, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), None) or not pbi.peb:
+            return ""
+        num = lambda b: int.from_bytes(b, "little")
+        params = num(_read_remote(k, h, pbi.peb + 0x20, 8))
+        us = _read_remote(k, h, params + 0x38, 16) if params else b""      # RTL_USER_PROCESS_PARAMETERS.CurrentDirectory
+        if len(us) < 16:
+            return ""
+        return _read_remote(k, h, num(us[8:16]), min(num(us[:2]), 2048)).decode("utf-16le", "ignore").rstrip("\\")
+    finally:
+        k.CloseHandle(h)
+
+def _is_game_dir(d):
+    return bool(d) and os.path.isdir(d) and any(os.path.exists(os.path.join(d, x)) for x in ("mods", "options.txt", "saves", "logs"))
+
 def game_dir_of(p):
-    """Game folder of one running client: --gameDir (Prism, Modrinth, Feather, Lunar, CurseForge, official...), else the
-    folder that holds the \\versions\\ or \\libraries\\ jars on its classpath, else the default .minecraft."""
-    cmd = p.get("CommandLine") or ""
+    """Game folder of one running client: --gameDir, else the process's own working folder (Prism, MultiMC...), else the
+    instance named by its natives path, else the folder holding its versions/libraries, else a guess: .minecraft."""
+    if p.get("GameDir"):
+        return p["GameDir"]
+    cmd, d = p.get("CommandLine") or "", ""
     gd = re.search(r'--gameDir[ =]\s*"?([^"]+?)"?(?:\s+--|\s*$)', cmd, re.I)
     if gd and os.path.isdir(gd.group(1).strip()):
-        return gd.group(1).strip()
-    for pat in (r'-D(?:fabric|fml|minecraft)\.gameDir=("[^"]+"|\S+)', r'-Duser\.dir=("[^"]+"|\S+)'):
-        m = re.search(pat, cmd, re.I)
-        if m and os.path.isdir(m.group(1).strip('"')):
-            return m.group(1).strip('"')
-    m = re.search(r'([A-Za-z]:\\[^";]*?)\\(?:versions|libraries)\\', cmd, re.I)
-    if m and os.path.isdir(os.path.join(m.group(1), "mods")):
-        return m.group(1)
-    return os.path.join(os.environ.get("APPDATA", ""), ".minecraft")
+        d = gd.group(1).strip()
+    if not d and p.get("ProcessId"):
+        try:
+            cwd = process_cwd(p["ProcessId"])
+        except Exception:
+            cwd = ""
+        d = cwd if _is_game_dir(cwd) else ""
+    if not d:
+        m = re.search(r'-Djava\.library\.path="?([A-Za-z]:[^;"]*?[\\/]instances[\\/][^\\/;"]+)', cmd, re.I)
+        for sub in ("minecraft", ".minecraft", ""):
+            if m and not d and _is_game_dir(os.path.join(m.group(1), sub)):
+                d = os.path.normpath(os.path.join(m.group(1), sub))
+    if not d:
+        for pat in (r'-D(?:fabric|fml|minecraft)\.gameDir=("[^"]+"|\S+)', r'-Duser\.dir=("[^"]+"|\S+)'):
+            m = re.search(pat, cmd, re.I)
+            if m and not d and os.path.isdir(m.group(1).strip('"')):
+                d = m.group(1).strip('"')
+    if not d:
+        m = re.search(r'([A-Za-z]:\\[^";]*?)\\(?:versions|libraries)\\', cmd, re.I)
+        if m and os.path.isdir(os.path.join(m.group(1), "mods")):
+            d = m.group(1)
+    p["GameDirGuess"] = not d
+    p["GameDir"] = d or os.path.join(os.environ.get("APPDATA", ""), ".minecraft")
+    return p["GameDir"]
 
 def minecraft_dirs(java, include_default=False):
     """Game folders of the RUNNING instances (from --gameDir). The default .minecraft is only added for
@@ -936,7 +1127,7 @@ def scan_storage_and_mods(rep, java):
                 mem = f"{int(p.get('WorkingSetSize') or 0) // (1024 * 1024)} MB"
             except (TypeError, ValueError):
                 mem = "?"
-            rows.append(f"PID {p.get('ProcessId')}  {p.get('Launcher', '?')}  version {ver.group(1) if ver else '?'}  {mem}  folder {game_dir_of(p)}"
+            rows.append(f"PID {p.get('ProcessId')}  {p.get('Launcher', '?')}  version {ver.group(1) if ver else '?'}  {mem}  folder {game_dir_of(p)}{' (GUESS: real folder could not be read)' if p.get('GameDirGuess') else ''}"
                         + (f"  (started by {' < '.join(p['Chain'][:3])})" if p.get("Chain") else ""))
         rep.sections.append(("RUNNING CLIENTS / LAUNCHER", rows))
     dirs = minecraft_dirs(java) or minecraft_dirs(java, include_default=True)
@@ -1122,7 +1313,7 @@ def scan_services(rep):
                      ("DcomLaunch", "DCOM launcher"), ("PlugPlay", "Plug and Play"), ("WSearch", "Windows Search"), ("Dusmsvc", "Data Usage")):
         st = ps("try { (Get-Service %s -ErrorAction Stop).Status } catch {}" % svc).strip()
         if st and st.lower() != "running":
-            rep.add(2 if svc != "DiagTrack" else 1, "Services", f"{svc} ({why}) is {st}: artifacts it produces will be missing")
+            rep.add(2 if svc in ("SysMain", "PcaSvc", "EventLog", "DPS", "Schedule", "bam", "DcomLaunch", "PlugPlay") else 1, "Services", f"{svc} ({why}) is {st}: artifacts it produces will be missing")
     if ps("try { (Get-Service WinRM -ErrorAction Stop).Status } catch {}").strip().lower() == "running":
         rep.add(1, "Services", "WinRM (PowerShell remoting) is running")
     # logging-related policies (a value of 0 = disabled; missing = default/enabled)
@@ -1200,7 +1391,7 @@ def scan_prefetch_integrity(rep, inst=(0, 0), pf_dir=None):
     for h, names in hashes.items():
         if len(names) > 1:
             rep.add(3, "Prefetch", f"Identical Prefetch files (overwritten with type/echo?): {', '.join(names[:4])}")
-    deny = ps(r"""try { (Get-Acl 'C:\Windows\Prefetch').Access | Where-Object {$_.AccessControlType -eq 'Deny'} | ForEach-Object { $_.IdentityReference.ToString() + ' ' + $_.FileSystemRights } } catch {}""")
+    deny = ps(r"""try { (Get-Acl "$env:SystemRoot\Prefetch").Access | Where-Object {$_.AccessControlType -eq 'Deny'} | ForEach-Object { $_.IdentityReference.ToString() + ' ' + $_.FileSystemRights } } catch {}""")
     for line in [l for l in deny.splitlines() if l.strip()]:
         rep.add(3, "Prefetch", f"Explicit DENY ACL on the Prefetch folder: {line.strip()}")
 
@@ -1405,16 +1596,16 @@ def scan_hosts(rep, path=None):
 
 def scan_recycle(rep, inst, recent_only=False):
     log("Recycle Bin ($I metadata)...")
-    root = "C:\\$Recycle.Bin"
     ws = inst[0] or inst[1]
     cut = recent_cut(inst) if recent_only else 0          # recent_only: only deletions around the screenshare count
-    try:
-        sids = os.listdir(root)
-    except OSError:
-        return
     now = time.time()
-    for sid in sids:
-        d = os.path.join(root, sid)
+    bins = []
+    for drv in fixed_drives():
+        try:
+            bins += [(sid, os.path.join(drv + "\\$Recycle.Bin", sid)) for sid in os.listdir(drv + "\\$Recycle.Bin")]
+        except OSError:
+            pass
+    for sid, d in bins:
         try:
             if not os.path.isdir(d):
                 continue
@@ -1536,55 +1727,90 @@ def recent_cut(inst, hours=6):
     """Start of the 'around the screenshare' window: when the game started, but never more than `hours` ago."""
     return max(inst[0] or 0, time.time() - hours * 3600)
 
+USN_REASONS = ((0x1, "data overwrite"), (0x2, "data extend"), (0x4, "data truncation"), (0x100, "file create"), (0x200, "file delete"),
+               (0x1000, "rename: old name"), (0x2000, "rename: new name"), (0x8000, "basic info change"))
+
+def _usn_k32():
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                  ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    return k
+
+def usn_open(drive, close=False):
+    """((handle, journal id, first usn, next usn) or None, Windows error)."""
+    k = _usn_k32()
+    h = k.CreateFileW(r"\\.\%s" % drive, 0x80000000 if is_admin() else 0x20, 7, None, 3, 0, None)     # else FILE_TRAVERSE
+    if not h or h == wintypes.HANDLE(-1).value:
+        return None, ctypes.get_last_error()
+    out, got = ctypes.create_string_buffer(80), wintypes.DWORD()
+    if not k.DeviceIoControl(h, 0x900F4, None, 0, out, 80, ctypes.byref(got), None):                     # FSCTL_QUERY_USN_JOURNAL
+        err = ctypes.get_last_error(); k.CloseHandle(h)
+        return None, err
+    num = lambda o: int.from_bytes(out.raw[o:o + 8], "little")
+    if close:
+        k.CloseHandle(h)
+    return (h, num(0), num(8), num(16)), 0
+
+def usn_parse(buf):
+    """(name, reason text, epoch) of the USN_RECORD_V2 entries in a buffer."""
+    o = 0
+    while o + 60 <= len(buf):
+        ln = int.from_bytes(buf[o:o + 4], "little")
+        if ln < 60 or o + ln > len(buf):
+            return
+        if int.from_bytes(buf[o + 4:o + 6], "little") == 2:
+            ts, reason = int.from_bytes(buf[o + 32:o + 40], "little"), int.from_bytes(buf[o + 40:o + 44], "little")
+            nl, no = int.from_bytes(buf[o + 56:o + 58], "little"), int.from_bytes(buf[o + 58:o + 60], "little")
+            yield (buf[o + no:o + no + nl].decode("utf-16le", "replace"), " | ".join(t for b, t in USN_REASONS if reason & b),
+                   (ts - 116444736000000000) / 1e7)
+        o += ln
+
+def usn_rows(drive, deadline, state):
+    """Rows of a drive's change journal straight from Windows (fsutil's output is translated on non-English systems)."""
+    j, err = usn_open(drive)
+    if not j:
+        state["err"] = err
+        return
+    k, (h, jid, start, end) = _usn_k32(), j
+    code = 0x900BB if is_admin() else 0x903AB                # FSCTL_READ_USN_JOURNAL / FSCTL_READ_UNPRIVILEGED_USN_JOURNAL
+    out, got = ctypes.create_string_buffer(1 << 20), wintypes.DWORD()
+    try:
+        while start < end:
+            if time.time() > deadline:
+                state["timeout"] = True
+                return
+            q = (start.to_bytes(8, "little") + (0xFFFFFFFF).to_bytes(4, "little") + bytes(4) + bytes(16) + jid.to_bytes(8, "little"))
+            if not k.DeviceIoControl(h, code, q, len(q), out, len(out), ctypes.byref(got), None):
+                state["err"] = ctypes.get_last_error()
+                return
+            if got.value <= 8:
+                return
+            data = out.raw[:got.value]
+            nxt = int.from_bytes(data[:8], "little")
+            yield from usn_parse(data[8:])
+            if nxt <= start:
+                return
+            start = nxt
+    finally:
+        k.CloseHandle(h)
+
 def scan_usn(rep, inst, window_only=False, budget=60):
     """Journal review like the staff guide's Echo Journal Viewer: deleted / renamed / overwritten .jar files, Prefetch
     deletions and attribute changes, JnativeHook libraries. With window_only, only events since the game started
     (max 6 h back) count, i.e. things done around the screenshare."""
     log("USN journal (deleted/renamed .jar files, Prefetch tampering)...")
-    if not is_admin():
-        rep.info.append("USN journal check skipped (needs administrator).")
-        return
     cut = recent_cut(inst) if window_only else 0
-    try:
-        proc = subprocess.Popen(["fsutil", "usn", "readjournal", "C:", "csv"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", **hidden_kwargs())
-    except Exception:
-        return
     deadline = time.time() + budget
-    hdr_seen = False
-    i_name = i_reason = i_time = None
-    pf_del, pf_basic, jar_ev, unparsed, rows = [], [], {}, 0, 0
-    for line in proc.stdout:
-        if time.time() > deadline:
-            proc.kill()
-            rep.info.append("USN scan stopped at its time budget (journal is large).")
-            break
-        if not hdr_seen:                       # fsutil prints several info lines before the CSV header
-            if line.startswith("Usn,"):
-                hdr = [h.strip().strip('"').lower() for h in next(csv.reader([line]))]
-                try:
-                    i_name = hdr.index("file name"); i_reason = hdr.index("reason"); i_time = hdr.index("time stamp")
-                except ValueError:
-                    proc.kill()
-                    return
-                hdr_seen = True
-            continue
+    pf_del, pf_basic, jar_ev, rows = [], [], {}, 0
+    states = {d: {} for d in fixed_drives()}
+    for name, reason, ts in (r for d in states for r in usn_rows(d, deadline, states[d])):
         rows += 1
-        low = line.lower()
-        if not any(k in low for k in (".pf", ".exe", ".dll", ".jar", "jnativehook")):
+        if ts < cut or not any(k in name.lower() for k in (".pf", ".exe", ".dll", ".jar", "jnativehook")):
             continue
-        try:
-            row = next(csv.reader([line]))
-            name, reason, ts_s = row[i_name], row[i_reason].lower(), row[i_time]
-        except Exception:
-            continue
-        ts = _parse_usn_ts(ts_s)
-        if window_only:
-            if ts is None:
-                unparsed += 1
-                continue
-            if ts < cut:
-                continue
+        ts_s = f"{datetime.datetime.fromtimestamp(max(ts, 0)):%Y-%m-%d %H:%M:%S}"
         nl = name.lower()
         kind = ("deleted" if "file delete" in reason else "renamed" if "rename" in reason
                 else "overwritten" if "data overwrite" in reason else None)
@@ -1616,8 +1842,11 @@ def scan_usn(rep, inst, window_only=False, budget=60):
         rnd = [n for n in names if looks_random(os.path.splitext(n)[0])]
         if rnd:
             rep.add(3, "USN journal", "Random-named .jar deleted/renamed (staff guide: most likely a cheat): " + ", ".join(rnd[:6]))
-    if unparsed:
-        rep.info.append(f"USN: {unparsed} events had timestamps in an unrecognised format and were skipped in the recent-window check.")
+    for d, st in states.items():
+        if st.get("timeout"):
+            rep.info.append(f"USN scan of {d} stopped at its time budget (journal is large).")
+        elif st.get("err") and st["err"] not in (1, 50, 1179):              # 1/50 = not NTFS, 1179 = reported by the event-log check
+            rep.info.append(f"USN journal of {d} could not be read (Windows error {st['err']}).")
     rep.info.append(f"USN journal rows examined: {rows}")
 
 # --- process memory strings (System Informer 'Memory > Strings' workflow, automated) ---
@@ -1728,7 +1957,7 @@ def mem_scan(pid, patterns, budget, ctx=(90, 130), utf16=True, mode="trie", dete
                             key = pat.decode("utf-16le" if is16 else "latin-1", "ignore")
                             ent = hits.setdefault(key, [0, []])
                             ent[0] += cnt
-                            if len(ent[1]) < 2:
+                            if len(ent[1]) < 8:          # several contexts: chat text or a game list must not hide a real hit
                                 s = max(0, i - ctx[0])
                                 if is16 and (i - s) % 2:
                                     s += 1
@@ -1790,6 +2019,17 @@ def _code_context(snip, key):
     s, k = (snip or "").lower(), re.escape(key.lower())
     return bool(re.search(r"[a-z0-9_$\-]+[./\\][a-z0-9_$\-]*" + k, s) or re.search(k + r"[./\\$]", s) or re.search(k + r"[a-z0-9_\-]*\.(?:jar|exe|dll|class|json)", s))
 
+def _part_of_word(snip, key):
+    """True when the match is only the middle of a longer ordinary word ("florens" in florensia.exe). A capital letter
+    (FlorensClient) or a usual suffix (florensclient) still counts as the name itself."""
+    for m in re.finditer(re.escape(key), snip or "", re.I):
+        pre, post = snip[:m.start()], snip[m.end():]
+        left = bool(re.search(r"[a-z]$", pre)) and m.group(0)[0].islower()
+        right = bool(re.match(r"[a-z]", post)) and not re.match(r"(?:client|loader|launcher|mod|hack|addon|lite|plus|v\d)", post)
+        if not left and not right:
+            return False
+    return True
+
 def _path_context(snip, key):
     """For system processes: only a real file path / file name counts (domains and free text do not)."""
     s, k = (snip or "").lower(), re.escape(key.lower())
@@ -1805,6 +2045,8 @@ def memory_finish(rep, started):
             res = None
         if res is None:
             rep.info.append(f"Memory of {label} (PID {pid}) could not be opened (protected process or no administrator rights).")
+            if is_mc:
+                rep.incomplete.append(f"the memory of Minecraft (PID {pid}) could not be read")
             continue
         hits, scanned, timed_out = res
         rep.info.append(f"Memory scan {label} PID {pid}: {scanned // (1024 * 1024)} MB read" + (" (stopped at time budget)" if timed_out else ""))
@@ -1825,10 +2067,11 @@ def memory_finish(rep, started):
             count, snips = hits.pop(key)
             if not is_mc:
                 continue
-            snip = snips[0] if snips else ""
-            ok = _inherently_code(key) or _code_context(snip, key)
+            good = next((x for x in snips if _code_context(x, key) and not (key.isalpha() and _part_of_word(x, key))), None)
+            snip = good or (snips[0] if snips else "")
+            ok = _inherently_code(key) or good is not None
             if tier == "A":
-                rep.add(3 if ok else 1, "Memory", f"{sig_label} signature '{key}' x{count} in {label} [staff-guide memory string]"
+                rep.add(3 if ok else 1, "Memory", f"{sig_label}: '{key}' x{count} in {label} [staff-guide memory string]"
                         + ("" if ok else " [no code context: could be text or a player name]") + f": ...{snip}...")
             elif ok:
                 weak.append((sig_label, key, count, snip))
@@ -1845,8 +2088,9 @@ def memory_finish(rep, started):
                 if key in seen_other:       # same string seen in several system processes: report once
                     continue
                 seen_other.add(key)
-            snip = snips[0] if snips else ""
-            code = _code_context(snip, key) if is_mc else _path_context(snip, key)
+            ctx_fn = _code_context if is_mc else _path_context
+            good = next((x for x in snips if ctx_fn(x, key) and not (key.isalpha() and _part_of_word(x, key))), None)
+            snip, code = good or (snips[0] if snips else ""), good is not None
             note = "" if code else " [no code/file-path context: could be a player name, domain or chat text]"
             if is_mc:
                 # a name in free text is usually a player/chat name (low). In code, a rare name like Doomsday is high;
@@ -1955,11 +2199,310 @@ def scan_alts(rep, needle):
                 if hits >= 30:
                     return
 
+# ----------------------------------------------------------------------------
+# in-process injection checks, PC-swap (Faker) checks, recent bypass commands
+# ----------------------------------------------------------------------------
+class THREADENTRY32(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ThreadID", wintypes.DWORD),
+                ("th32OwnerProcessID", wintypes.DWORD), ("tpBasePri", wintypes.LONG), ("tpDeltaPri", wintypes.LONG), ("dwFlags", wintypes.DWORD)]
+
+HOOK_TARGETS = (("user32.dll", "GetAsyncKeyState"), ("user32.dll", "SendInput"), ("user32.dll", "mouse_event"),
+                ("user32.dll", "GetKeyState"), ("user32.dll", "SetCursorPos"), ("gdi32.dll", "SwapBuffers"), ("opengl32.dll", "wglSwapBuffers"))
+
+def _k32():
+    """A private kernel32/ntdll/psapi binding so these prototypes cannot collide with the memory scanner's."""
+    k, n, p = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll"), ctypes.WinDLL("psapi")
+    V, H, D, S = ctypes.c_void_p, wintypes.HANDLE, wintypes.DWORD, ctypes.c_size_t
+    k.OpenProcess.restype = H; k.OpenProcess.argtypes = [D, wintypes.BOOL, D]
+    k.OpenThread.restype = H; k.OpenThread.argtypes = [D, wintypes.BOOL, D]
+    k.CloseHandle.argtypes = [H]
+    k.ReadProcessMemory.restype = wintypes.BOOL; k.ReadProcessMemory.argtypes = [H, V, V, S, ctypes.POINTER(S)]
+    k.VirtualQueryEx.restype = S; k.VirtualQueryEx.argtypes = [H, V, ctypes.POINTER(MBI), S]
+    k.CreateToolhelp32Snapshot.restype = H; k.CreateToolhelp32Snapshot.argtypes = [D, D]
+    k.Thread32First.argtypes = k.Thread32Next.argtypes = [H, ctypes.POINTER(THREADENTRY32)]
+    k.GetProcAddress.restype = V; k.GetProcAddress.argtypes = [wintypes.HMODULE, ctypes.c_char_p]
+    k.LoadLibraryW.restype = wintypes.HMODULE; k.LoadLibraryW.argtypes = [wintypes.LPCWSTR]
+    k.IsWow64Process.argtypes = [H, ctypes.POINTER(wintypes.BOOL)]
+    n.NtQueryInformationThread.argtypes = [H, ctypes.c_int, V, wintypes.ULONG, V]
+    p.EnumProcessModulesEx.argtypes = [H, V, D, ctypes.POINTER(D), D]
+    p.GetModuleFileNameExW.argtypes = [H, wintypes.HMODULE, wintypes.LPWSTR, D]
+    p.GetModuleInformation.argtypes = [H, wintypes.HMODULE, V, D]
+    return k, n, p
+
+def _read_remote(k, h, addr, n):
+    buf, got = ctypes.create_string_buffer(n), ctypes.c_size_t()
+    if addr and k.ReadProcessMemory(h, addr, buf, n, ctypes.byref(got)):
+        return buf.raw[:got.value]
+    return b""
+
+def _remote_modules(k, p, h):
+    """[(base, size, path)] of a process."""
+    arr, need = (wintypes.HMODULE * 2048)(), wintypes.DWORD()
+    if not p.EnumProcessModulesEx(h, arr, ctypes.sizeof(arr), ctypes.byref(need), 3):
+        return []
+    class MI(ctypes.Structure):
+        _fields_ = [("base", ctypes.c_void_p), ("size", wintypes.DWORD), ("entry", ctypes.c_void_p)]
+    out = []
+    for m in arr[:min(need.value // ctypes.sizeof(wintypes.HMODULE), 2048)]:
+        mi, nm = MI(), ctypes.create_unicode_buffer(1024)
+        if m and p.GetModuleInformation(h, m, ctypes.byref(mi), ctypes.sizeof(mi)):
+            p.GetModuleFileNameExW(h, m, nm, 1024)
+            out.append((mi.base or 0, mi.size, nm.value))
+    return out
+
+def _decode_jump(code, addr, read):
+    """Target of an x64 jump at the start of `code` (the shapes inline hooks use), else None."""
+    if len(code) >= 5 and code[0] == 0xE9:
+        return (addr + 5 + int.from_bytes(code[1:5], "little", signed=True)) & 0xFFFFFFFFFFFFFFFF
+    if len(code) >= 6 and code[:2] == b"\xff\x25":
+        ptr = read(addr + 6 + int.from_bytes(code[2:6], "little", signed=True), 8)
+        return int.from_bytes(ptr, "little") if len(ptr) == 8 else None
+    if len(code) >= 12 and code[:2] == b"\x48\xb8" and code[10:12] == b"\xff\xe0":        # mov rax, imm64 ; jmp rax
+        return int.from_bytes(code[2:10], "little")
+    if len(code) >= 13 and code[:2] == b"\x49\xbb" and code[10:13] == b"\x41\xff\xe3":    # mov r11, imm64 ; jmp r11
+        return int.from_bytes(code[2:10], "little")
+    return None
+
+def inspect_injection(pid):
+    """Read-only. Returns (error, hooks, threads):
+    hooks   = [(api, where it ends up, backed by a module?)]
+    threads = [description of threads whose start address is executable private memory that no module backs]"""
+    k, n, p = _k32()
+    h = k.OpenProcess(0x0410, False, pid)
+    if not h:
+        return "could not be opened", [], []
+    hooks, threads = [], []
+    try:
+        try:
+            pm, nm = wintypes.USHORT(), wintypes.USHORT()
+            k.IsWow64Process2.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT)]
+            if k.IsWow64Process2(h, ctypes.byref(pm), ctypes.byref(nm)) and nm.value != 0x8664:
+                return "runs on a non-x64 PC (hook check skipped)", [], []
+        except AttributeError:
+            pass
+        wow = wintypes.BOOL()
+        if k.IsWow64Process(h, ctypes.byref(wow)) and wow.value:
+            return "is 32-bit (hook check skipped)", [], []
+        mods = _remote_modules(k, p, h)
+        if not mods:
+            return "did not allow listing its modules", [], []
+        owner = lambda a: next((m for m in mods if m[0] <= a < m[0] + m[1]), None)
+        read = lambda a, c: _read_remote(k, h, a, c)
+        for dll, api in HOOK_TARGETS:
+            rem = next((m for m in mods if os.path.basename(m[2]).lower() == dll), None)
+            loc = k.LoadLibraryW(dll) if rem else None
+            fn = k.GetProcAddress(loc, api.encode()) if loc else None
+            if not fn or not (loc <= fn < loc + rem[1]):        # forwarded export: lives in another DLL
+                continue
+            addr = rem[0] + (fn - loc)
+            code = read(addr, 16)
+            if not code or code == ctypes.string_at(fn, 16):    # identical to our own clean copy: not hooked
+                continue
+            tgt = _decode_jump(code, addr, read)
+            for _ in range(5):                                  # overlays jump through a small private trampoline first
+                if not tgt or owner(tgt):
+                    break
+                nxt = _decode_jump(read(tgt, 16), tgt, read)
+                if not nxt:
+                    break
+                tgt = nxt
+            if tgt:
+                m = owner(tgt)
+                hooks.append((f"{dll}!{api}", m[2] if m else f"0x{tgt:x}", bool(m)))
+        snap = k.CreateToolhelp32Snapshot(4, 0)
+        te = THREADENTRY32(); te.dwSize = ctypes.sizeof(te)
+        more = k.Thread32First(snap, ctypes.byref(te))
+        while more:
+            if te.th32OwnerProcessID == pid:
+                th = k.OpenThread(0x40, False, te.th32ThreadID)
+                if th:
+                    start = ctypes.c_void_p()
+                    st = n.NtQueryInformationThread(th, 9, ctypes.byref(start), ctypes.sizeof(start), None)
+                    k.CloseHandle(th)
+                    a = start.value or 0
+                    if st == 0 and a and not owner(a):
+                        mbi = MBI()
+                        if (k.VirtualQueryEx(h, a, ctypes.byref(mbi), ctypes.sizeof(mbi)) and mbi.State == 0x1000
+                                and mbi.Type != 0x1000000 and mbi.Protect & 0xF0):
+                            threads.append(f"thread {te.th32ThreadID} starts at 0x{a:x} (protect 0x{mbi.Protect:x})")
+            more = k.Thread32Next(snap, ctypes.byref(te))
+        k.CloseHandle(snap)
+    finally:
+        k.CloseHandle(h)
+    return None, hooks, threads
+
+def scan_injection(rep, java):
+    """Inline hooks on input/render functions and threads running from memory no DLL backs, inside the running Minecraft."""
+    log("Injection checks in the running Minecraft (hooked input/render functions, hidden threads)...")
+    for pr in java:
+        pid = int(pr["ProcessId"])
+        err, hooks, threads = inspect_injection(pid)
+        if err:
+            rep.info.append(f"Injection check: PID {pid} {err}.")
+            continue
+        for api, where, backed in hooks:
+            if backed:      # Discord/Steam/OBS/RTSS/driver overlays do this legitimately
+                rep.info.append(f"PID {pid}: {api} is hooked by {where} (normal for overlays and recording software; check the file).")
+            else:
+                rep.add(2, "Injection", f"PID {pid}: {api} is hooked and jumps to memory that no DLL backs ({where})")
+        if threads:
+            rep.add(2, "Injection", f"PID {pid}: {len(threads)} thread(s) started in executable memory that no DLL backs: {'; '.join(threads[:4])}")
+        rep.info.append(f"Injection check: PID {pid} inspected ({len(hooks)} hooked functions, {len(threads)} unbacked threads).")
+
+JVM_ENV = ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")
+
+def scan_jvm_env(rep, env=None):
+    """Environment variables that silently add options (such as a Java agent) to every Java program."""
+    log("Java option environment variables...")
+    found = dict(env or {})
+    if env is None:
+        for hive, key in ((player_hive()[0], player_hive()[1] + "Environment"),
+                          (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+            for name in JVM_ENV:
+                try:
+                    with winreg.OpenKey(hive, key) as hk:
+                        found[name] = str(winreg.QueryValueEx(hk, name)[0])
+                except OSError:
+                    pass
+    for name, val in found.items():
+        bad = re.search(r"-(javaagent|agentpath|agentlib|xbootclasspath)", val, re.I)
+        rep.add(3 if bad else 1, "JVM environment", f"{name} is set: {val[:200]}" + (" (loads code into every Java program)" if bad else ""))
+
+def scan_pc_swap(rep, facts=None):
+    """Signs of a PC-swap / man-in-the-middle proxy (Faker): the shown PC reaches the server through a second PC.
+    Offline: reads local network settings only and never connects to anything."""
+    log("PC-swap checks (internet sharing, port redirection, proxy traces)...")
+    f = facts
+    if f is None:
+        f = (ps_json(r"""$g=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object { $_.NextHop });
+$s=@(Get-CimInstance Win32_Service -Filter "Name='icssvc' AND State='Running'" | ForEach-Object { $_.Name });
+$ip=@(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress });
+$r=(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction SilentlyContinue).IPEnableRouter;
+$d=@(Get-CimInstance Win32_SystemDriver | Where-Object { $_.Name -like 'WinDivert*' -and $_.State -eq 'Running' } | ForEach-Object { $_.Name });
+$p=(netsh interface portproxy show all | Out-String);
+[pscustomobject]@{gw=$g;svc=$s;ip=$ip;router=[int]$r;divert=$d;proxy=$p} | ConvertTo-Json -Compress""", 60) or [{}])[0]
+    aslist = lambda v: [str(x) for x in (v if isinstance(v, list) else [v] if v else [])]
+    if any(g.startswith("192.168.137.") for g in aslist(f.get("gw"))):
+        rep.add(2, "PC swap", "Internet comes through another Windows PC (gateway 192.168.137.x = Internet Connection Sharing). Ask what that PC is.")
+    if "192.168.137.1" in aslist(f.get("ip")) or aslist(f.get("svc")):
+        rep.add(1, "PC swap", "This PC is sharing its internet connection or Mobile Hotspot is running. Ask which device is connected.")
+    if f.get("router"):
+        rep.add(1, "PC swap", "IP forwarding (IPEnableRouter) is on: this PC can relay traffic for another device.")
+    if aslist(f.get("divert")):
+        rep.add(2, "PC swap", "The WinDivert traffic-redirect driver is running (used by Faker, but also by some VPN/anti-throttling tools).")
+    rules = re.findall(r"^\s*(\S+)\s+(\d{1,5})\s+(\S+)\s+(\d{1,5})\s*$", f.get("proxy") or "", re.M)
+    for la, lp, ra, rp in rules[:5]:
+        rep.add(2, "PC swap", f"Port redirection rule: {la}:{lp} -> {ra}:{rp}")
+    if facts is None and os.path.isdir(os.path.join(os.environ.get("APPDATA", ""), ".faker")):
+        rep.add(3, "PC swap", "%APPDATA%\\.faker exists (data folder of the Faker proxy)")
+
+RECENT_CMD = (
+    (r"wevtutil(\.exe)?\s+(cl|clear-log)\b|clear-eventlog\b", "clears event logs", 3),
+    (r"fsutil(\.exe)?\s+usn\s+deletejournal", "deletes the USN journal", 3),
+    (r"(del|rd|rmdir|erase|remove-item)\b[^\n]*\\prefetch", "deletes Prefetch", 3),
+    (r"attrib\b[^\n]*\+r[^\n]*\.pf\b|attrib\b[^\n]*\\prefetch", "changes Prefetch attributes", 3),
+    (r"(net|sc)(\.exe)?\s+stop\s+(eventlog|sysmain|pcasvc|dps|diagtrack|bam|dusmsvc)|stop-service\b[^\n]*(eventlog|sysmain|pcasvc|dps)", "stops a logging service", 3),
+    (r"vssadmin(\.exe)?\s+delete\s+shadows", "deletes shadow copies", 3),
+    (r"\bcipher(\.exe)?\s+/w", "wipes free disk space", 2),
+)
+
+def classify_command(cmd):
+    return next(((why, sev) for rx, why, sev in RECENT_CMD if re.search(rx, cmd or "", re.I)), None)
+
+def scan_recent_commands(rep, hours=1, data=None):
+    """Commands that destroy evidence: Win+R history, and PowerShell script-block events / history from the last hour."""
+    log("Recent evidence-wiping commands (Win+R, PowerShell)...")
+    rows = list(data or [])
+    if data is None:
+        try:
+            with winreg.OpenKey(player_hive()[0], player_hive()[1] + r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU") as hk:
+                for i in range(winreg.QueryInfoKey(hk)[1]):
+                    nm, val, _ = winreg.EnumValue(hk, i)
+                    if nm != "MRUList":
+                        rows.append(("Win+R history", str(val).split("\\1")[0]))
+        except OSError:
+            pass
+        for ev in ps_json("Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational';Id=4104;"
+                          f"StartTime=(Get-Date).AddHours(-{hours})}} -MaxEvents 300 -ErrorAction SilentlyContinue | ForEach-Object "
+                          "{ [pscustomobject]@{m=[string]$_.Properties[2].Value} } | ConvertTo-Json -Compress", 40):
+            rows.append(("PowerShell event 4104", ev.get("m") or ""))
+        hist = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt")
+        try:
+            if time.time() - os.path.getmtime(hist) < hours * 3600:
+                with open(hist, encoding="utf-8", errors="replace") as fh:
+                    rows += [("PowerShell history (file changed this hour; the line may be older)", ln) for ln in fh.read().splitlines()[-40:]]
+        except OSError:
+            pass
+    for src_name, cmd in rows:
+        if len(cmd) > 4000:         # whole scripts (modules, scanners) mention these commands without running them
+            continue
+        hit = classify_command(cmd)
+        if hit:
+            dated = src_name.startswith("PowerShell event")
+            rep.add(hit[1] if dated else min(hit[1], 2), "Recent command", f"{src_name}: {hit[0]}: {cmd.strip()[:160]}")
+
+def check_jar_integrity(path, z, rep, started=0):
+    """Signs that a mod jar was edited by hand, hides native code, or was swapped while the game was running."""
+    infos = [i for i in z.infolist() if not i.is_dir()]
+    seen, dup = set(), []
+    for i in infos:
+        if i.filename in seen and i.filename.endswith((".class", ".json")):
+            dup.append(i.filename)
+        seen.add(i.filename)
+    if dup:
+        rep.add(2, "Mods folder", f"{path}: {len(dup)} duplicate entries inside the jar (e.g. {dup[0]}): it was edited after it was built")
+    cls = [i for i in infos if i.filename.endswith(".class")]
+    if len(cls) >= 20:
+        days = sorted(i.date_time[:3] for i in cls)
+        mid = datetime.date(*days[len(days) // 2]) if days[len(days) // 2][1] and days[len(days) // 2][2] else None
+        if mid and mid.year > 1980:
+            late = [i.filename for i in cls if i.date_time[1] and i.date_time[2] and (datetime.date(*i.date_time[:3]) - mid).days > 2]
+            if 0 < len(late) <= max(3, len(cls) // 20):
+                rep.add(1, "Mods folder", f"{path}: {len(late)} of {len(cls)} classes are newer than the rest (e.g. {late[0]}): possibly edited")
+    nat = [i.filename for i in infos if i.filename.lower().endswith((".dll", ".exe"))]
+    if any(n.lower().endswith(".exe") for n in nat):
+        rep.add(2, "Mods folder", f"{path}: contains an .exe ({next(n for n in nat if n.lower().endswith('.exe'))})")
+    elif nat:
+        rep.info.append(f"Mod with bundled native DLLs (voice/audio/render mods do this normally): {os.path.basename(path)}: {', '.join(nat[:3])}")
+    if started:
+        try:
+            mt = os.path.getmtime(path)
+            if mt > started + 30:
+                rep.add(2, "Mods folder", f"{path}: file changed {int((mt - started) / 60)} min AFTER Minecraft started (swapped or updated while running)")
+        except OSError:
+            pass
+
+def scan_jar_integrity(rep, java):
+    log("Mod jar integrity (edited, swapped while running, hidden native code)...")
+    for p in java:
+        mods = os.path.join(game_dir_of(p), "mods")
+        started = p.get("Started") or 0
+        if not os.path.isdir(mods):
+            continue
+        for fn in sorted(os.listdir(mods))[:600]:
+            if fn.lower().endswith(".jar"):
+                full = os.path.join(mods, fn)
+                try:
+                    with zipfile.ZipFile(full) as z:
+                        check_jar_integrity(full, z, rep, started)
+                except (zipfile.BadZipFile, OSError, ValueError):
+                    rep.add(1, "Mods folder", f"{full}: not a readable jar")
+
+_SECRET_RX = re.compile(r"(?i)((?:cookie|set-cookie|authorization|x-auth-token)\s*:\s*|(?:--accesstoken|--uuid|--xuid|access_?token|session(?:id)?|refresh_?token)[\"']?\s*[=: ]\s*[\"']?)([^\s\"',;&]+(?:=[^\s\"',;&]+)?)")
+_JWT_RX = re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]*)?")
+
+def redact(s):
+    """Login tokens and cookies can sit next to a match in memory; they must never reach a report that gets pasted to staff."""
+    return _JWT_RX.sub("[removed]", _SECRET_RX.sub(lambda m: m.group(1) + "[removed]", s))
+
 def build_text(rep, scan_id):
     verdict, _ = rep.verdict()
     lines = [f"SS TOOL REPORT  {scan_id}", f"Time (UTC): {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M:%S}",
              f"Host: {socket.gethostname()}  User: {os.environ.get('USERNAME','?')}  OS: {platform.platform()}",
-             f"Admin: {is_admin()}", f"Verdict: {verdict}  (score {rep.score()})", ""]
+             f"Admin: {is_admin()}", f"Verdict: {verdict}  (score {rep.score()})"]
+    if rep.incomplete:
+        lines.append("NOT FULLY CHECKED: " + "; ".join(rep.incomplete))
+    lines.append("")
     for sev, title in ((3, "HIGH"), (2, "MEDIUM"), (1, "LOW")):
         items = [f for f in rep.findings if f["sev"] == sev]
         if items:
@@ -2057,6 +2600,8 @@ is not what is being checked; running them is. It looks at:
  - signs of hiding a scan: cleared logs/Prefetch/USN journal, a stopped
    logging service, a hosts file that blocks screenshare sites, and .jar
    files deleted or renamed around the time of the scan
+ - local network settings that show a second PC relaying your connection, and
+   Win+R / last-hour PowerShell commands that wipe logs (only those lines)
 It only READS information; it does not change or delete anything, it does
 not download or run other programs, and it does not read passwords,
 browser data, or your personal files. Files, downloads and history that are
@@ -2130,7 +2675,20 @@ def _cmd_scan(args):
     scan_id = uuid.uuid4().hex[:8]
     rep = Report()
     java_all = scan_processes(rep)
+    try:
+        use_player_profile(rep, java_all)
+    except Exception as e:
+        rep.info.append(f"Player account check failed: {type(e).__name__}: {e}")
     java = pick_deep(java_all, args.max_java)
+    if not java_all:
+        rep.incomplete.append("Minecraft was not running")
+    elif len(java) < len(java_all):
+        rep.incomplete.append(f"only {len(java)} of {len(java_all)} Minecraft clients were deep-scanned")
+    if not is_admin():
+        rep.incomplete.append("no administrator rights")
+        rep.info.append("Without administrator rights Windows hides most file names in the USN journal, and Prefetch and the Security log cannot be read.")
+    if ps("1+1") != "2":
+        rep.incomplete.append("PowerShell is blocked on this PC, so service, event-log and signature checks did not run")
     # memory scans run in separate worker processes while everything else is scanned
     # default = what is RUNNING right now (owning a cheat client is not a violation, running one is);
     # --forensic additionally reports files/history/tampering and scans system-process memory
@@ -2139,12 +2697,13 @@ def _cmd_scan(args):
     inst = instance_window(java)
     # independent checks run concurrently; the slowest are listed first
     jobs = [(scan_java_all, (rep, java_all, java)), (scan_mc_files, (rep, java)), (scan_mc_windows, (rep, java)),
-            (scan_mods_deep, (rep, java, args.verify_online)), (scan_storage_and_mods, (rep, java_all))]
+            (scan_mods_deep, (rep, java, args.verify_online)), (scan_storage_and_mods, (rep, java_all)),
+            (scan_injection, (rep, java)), (scan_jvm_env, (rep,)), (scan_jar_integrity, (rep, java))]
     if not args.mc_only:
         # bypass detection from the staff guide + things deleted/renamed around the screenshare (time-limited unless --forensic)
         jobs += [(scan_all_processes, (rep,)), (scan_hosts, (rep,)), (scan_prefetch_integrity, (rep, inst)), (scan_services, (rep,)),
                  (scan_event_logs, (rep,)), (scan_usn, (rep, inst, not args.forensic, 90 if args.forensic else 40)),
-                 (scan_recycle, (rep, inst, not args.forensic))]
+                 (scan_recycle, (rep, inst, not args.forensic)), (scan_pc_swap, (rep,)), (scan_recent_commands, (rep,))]
     if args.alt:
         jobs.append((scan_alts, (rep, args.alt)))
     if args.forensic:
